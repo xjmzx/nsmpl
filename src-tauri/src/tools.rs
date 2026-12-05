@@ -189,6 +189,141 @@ pub fn command(name: &str) -> Result<Command, String> {
     }
 }
 
+/// What one tool reported about itself: where it resolved, and which build it
+/// is. Both parts matter and for different reasons — the path answers "is the
+/// app even looking at the binary I installed?", which is the macOS PATH
+/// problem this module exists for, and the version answers "is this the same
+/// toolchain as the other box?", which is the one it did not.
+///
+/// The second question has a history. ntree cut clips with
+/// `ffmpeg -ss <n> -i …` for five releases without complaint, then started
+/// failing on most of a library the day the host moved to ffmpeg 9 — the code
+/// identical, the files identical, only the binary changed. Nothing in the app
+/// could say which ffmpeg it had just used, so the first useful fact took a
+/// reproduction to establish. This type is so the next one does not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolVersion {
+    pub name: String,
+    /// None when the tool did not resolve at all.
+    pub path: Option<PathBuf>,
+    /// None when it resolved but would not say which build it is.
+    pub version: Option<String>,
+}
+
+impl ToolVersion {
+    /// One line fit to show a user or paste into a report:
+    /// `ffmpeg 9.1 (/opt/homebrew/bin/ffmpeg)`. Never panics and never lies —
+    /// a tool that did not resolve says so rather than reading as a blank.
+    ///
+    /// `allow(dead_code)` for the same reason as `command` below: this module
+    /// is vendored across three apps and they use different parts of it. Only
+    /// ntree renders this line today, so unused in the other two is expected
+    /// rather than rot.
+    #[allow(dead_code)]
+    pub fn line(&self) -> String {
+        match (&self.version, &self.path) {
+            (Some(v), Some(p)) => format!("{} {v} ({})", self.name, p.display()),
+            (None, Some(p)) => format!("{} (version unknown) ({})", self.name, p.display()),
+            _ => format!("{} not found", self.name),
+        }
+    }
+}
+
+/// Successful version reads only, same rule as `cache()` and for the same
+/// reason: a tool installed mid-session must be picked up without a restart.
+fn version_cache() -> &'static Mutex<HashMap<String, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The version token out of a tool's banner: `ffmpeg version 9.1 Copyright…`
+/// gives `9.1`, and Debian's `ffmpeg version 8.0.1-3ubuntu2 Copyright…` gives
+/// the whole `8.0.1-3ubuntu2`, which is what you want — the distro revision is
+/// half the answer to "which build is this".
+///
+/// Strict on purpose: no `version` word, no answer. An earlier draft returned
+/// the first line whole when it did not fit the shape, on the principle that
+/// evidence should not be discarded — and `aubio -version`, which aubio does
+/// not understand, duly printed its usage text, which the UI then showed as
+/// `aubio usage: aubio [-h] [-V] …`. That principle belongs to error
+/// reporting, where any line of the tool beats none. A version field is
+/// different: a usage dump is not a version, and "unknown" is the honest
+/// answer. The path is reported either way, and the path is the actionable
+/// half.
+fn parse_version(line: &str) -> Option<String> {
+    let mut words = line.trim().split_whitespace();
+    while let Some(w) = words.next() {
+        if w.eq_ignore_ascii_case("version") {
+            if let Some(v) = words.next() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Ask a resolved binary which build it is.
+///
+/// Two flags, because the tools this module resolves disagree: ffmpeg and
+/// ffprobe answer `-version`, aubio answers `--version`. Trying both in turn
+/// beats a per-tool table that goes stale the moment a fourth tool is added.
+///
+/// BOTH flags are always tried, and a flag the tool rejects is simply one that
+/// yielded no version — never a stopping point. aubio answers `-version` with
+/// a usage message, so a loop that took the first flag to produce *output*
+/// would report the usage text and never reach `--version`, which works.
+///
+/// Output is read from stdout, then stderr — some builds announce themselves
+/// on the latter — and the exit status is deliberately not required to be
+/// success: what matters is whether it named a version.
+///
+/// No timeout here, unlike the real work. `-version` prints a constant and
+/// exits; a build that hangs on it is a build that will hang on everything,
+/// and the machinery to kill it lives in the apps rather than this module.
+/// Call this once and keep the answer, not once per render.
+fn query_version(path: &Path) -> Option<String> {
+    for flag in ["-version", "--version"] {
+        let Ok(out) = quiet_command(path).arg(flag).output() else {
+            continue;
+        };
+        for stream in [&out.stdout, &out.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            if let Some(v) = text
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .and_then(parse_version)
+            {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Where `name` resolved and which build it is. Safe to call for a tool that
+/// is not installed: the result says so.
+pub fn tool_version(name: &str) -> ToolVersion {
+    let Some(path) = resolve(name) else {
+        return ToolVersion { name: name.to_string(), path: None, version: None };
+    };
+    if let Some(v) = version_cache().lock().ok().and_then(|c| c.get(name).cloned()) {
+        return ToolVersion { name: name.to_string(), path: Some(path), version: Some(v) };
+    }
+    let version = query_version(&path);
+    if let (Some(v), Ok(mut c)) = (&version, version_cache().lock()) {
+        c.insert(name.to_string(), v.clone());
+    }
+    ToolVersion { name: name.to_string(), path: Some(path), version }
+}
+
+/// The same for several tools. Each app passes the ones it actually spawns —
+/// ntree ffmpeg and ffprobe, nplay ffmpeg and aubio, nsmpl all three — so a
+/// tool an app never uses is never reported as missing from it.
+#[allow(dead_code)]
+pub fn tool_versions(names: &[&str]) -> Vec<ToolVersion> {
+    names.iter().map(|n| tool_version(n)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +358,64 @@ mod tests {
         // ffprobe ships inside ffmpeg; pointing at a package called "ffprobe"
         // would send the user somewhere that does not exist.
         assert!(not_found_message("ffprobe").contains("ffmpeg"));
+    }
+
+    #[test]
+    fn version_token_comes_out_of_the_banner() {
+        // The three shapes these tools actually print.
+        assert_eq!(
+            parse_version("ffmpeg version 9.1 Copyright (c) 2000-2026 the FFmpeg developers"),
+            Some("9.1".to_string())
+        );
+        assert_eq!(parse_version("aubio version 0.4.9"), Some("0.4.9".to_string()));
+        // A distro revision is half the answer to "which build is this", so it
+        // is kept whole rather than trimmed back to 8.0.1.
+        assert_eq!(
+            parse_version("ffmpeg version 8.0.1-3ubuntu2 Copyright (c) 2000-2025"),
+            Some("8.0.1-3ubuntu2".to_string())
+        );
+    }
+
+    #[test]
+    fn a_banner_that_names_no_version_yields_none() {
+        // The one that caught this: aubio does not understand `-version` and
+        // prints its usage instead. Showing that as the version is worse than
+        // showing nothing, and it also hid the fact that `--version` works.
+        assert_eq!(parse_version("usage: aubio [-h] [-V] ..."), None);
+        assert_eq!(parse_version("some-tool 1.2.3"), None);
+        assert_eq!(parse_version("   "), None);
+        assert_eq!(parse_version(""), None);
+        // "version" as the last word promises a token that never comes.
+        assert_eq!(parse_version("tool version"), None);
+    }
+
+    #[test]
+    fn a_missing_tool_says_so_rather_than_reading_blank() {
+        let tv = tool_version("ndisc-definitely-not-a-real-binary");
+        assert!(tv.path.is_none() && tv.version.is_none());
+        assert!(tv.line().ends_with("not found"), "{}", tv.line());
+    }
+
+    /// What this machine would put on a failure report. Ignored by default —
+    /// it needs the real tools installed — but it is the only check that
+    /// proves the whole path end to end, and it is the one to run when a box
+    /// behaves differently from another:
+    /// `cargo test -p ntree --lib -- --ignored --nocapture reports_this_box`.
+    #[test]
+    #[ignore]
+    fn reports_this_box() {
+        for t in tool_versions(&["ffmpeg", "ffprobe", "aubio"]) {
+            println!("{}", t.line());
+        }
+    }
+
+    /// `sh --version` prints a banner on every unix worth the name, so this
+    /// exercises the real spawn-and-parse path rather than mocking it.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_binary_reports_a_path_and_usually_a_version() {
+        let tv = tool_version("sh");
+        assert!(tv.path.as_ref().is_some_and(|p| p.is_absolute()), "{tv:?}");
+        assert!(tv.line().starts_with("sh "), "{}", tv.line());
     }
 }
