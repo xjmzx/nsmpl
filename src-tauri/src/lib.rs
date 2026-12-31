@@ -2,6 +2,7 @@
 
 // External tools (ffmpeg/ffprobe/aubio) are resolved to an absolute path
 // before spawning — see tools.rs for why PATH alone is not enough.
+mod lock;
 mod tools;
 
 use std::collections::BTreeMap;
@@ -1167,12 +1168,16 @@ struct RootEntry {
     /// (e.g. music_clips mirrorOf music) — used to resolve a clip's source.
     #[serde(rename = "mirrorOf", default)]
     mirror_of: Option<String>,
+    /// ndisc files releases found here into this collection.
+    #[serde(default)]
+    collection: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RootsManifest {
     #[serde(default)]
-    roots: std::collections::HashMap<String, RootEntry>,
+    /// Ordered, so "the first mirror" (`clips_root`) is the same one every time.
+    roots: BTreeMap<String, RootEntry>,
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -1710,6 +1715,7 @@ pub fn run() {
             known_bpm,
             released_rels,
             clips_root,
+            lock::publish_block,
             folder_coverage
         ])
         .run(tauri::generate_context!())

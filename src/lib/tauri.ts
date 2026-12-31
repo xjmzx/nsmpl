@@ -67,6 +67,12 @@ export async function resolveSource(path: string): Promise<SourceResolution> {
   return invoke<SourceResolution>("resolve_source", { path });
 }
 
+/** Why this file must not be published (it comes from a release ndisc has
+ *  locked), or null. `webRoot` is the folder of AAC web copies. */
+export async function publishBlock(path: string, webRoot: string): Promise<string | null> {
+  return invoke<string | null>("publish_block", { path, webRoot });
+}
+
 /// Per-clip duration coverage for a folder: each clip's own probed length and
 /// its resolved source-track length (both null when unprobeable / unresolved).
 /// Cheap header-only ffprobe, run live on folder-open — powers the clip-coverage

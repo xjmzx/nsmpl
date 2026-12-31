@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { Section } from "./Section";
 import { CollapsedStrip } from "./CollapsedStrip";
-import { clipsRoot, pathExists, readAudioFile, type AudioFile } from "../lib/tauri";
+import { clipsRoot, pathExists, publishBlock, readAudioFile, type AudioFile } from "../lib/tauri";
 import {
   DEFAULT_NIP96_ENDPOINT,
   generateIdentity,
@@ -102,6 +102,13 @@ const WEB_CLIP_EXT = "m4a";
 function mimeFor(name: string): string {
   const ext = name.split(".").pop()?.toLowerCase() ?? "";
   return MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+
+/** Why publishing this file is refused, or null. If ndisc's locks can't be
+ *  checked it is refused too: a publish can't be taken back. */
+function blockReason(path: string): Promise<string | null> {
+  const webRoot = localStorage.getItem(WEB_ROOT_KEY) ?? DEFAULT_WEB_ROOT;
+  return publishBlock(path, webRoot).catch((e) => `ndisc's locks can't be checked (${String(e)})`);
 }
 
 type Status =
@@ -238,6 +245,18 @@ export function NostrPanel({
       : (flacPath ?? file?.path ?? "");
   const publishName = publishPath.split("/").pop() ?? file?.name ?? "";
 
+  // Asked per selection, and again just before uploading.
+  const [blocked, setBlocked] = useState<string | null>(null);
+  useEffect(() => {
+    setBlocked(null);
+    if (!publishPath) return;
+    let alive = true;
+    void blockReason(publishPath).then((b) => alive && setBlocked(b));
+    return () => {
+      alive = false;
+    };
+  }, [publishPath]);
+
   function addRelay() {
     const url = newRelay.trim();
     if (!url || relays.includes(url)) return;
@@ -268,6 +287,13 @@ export function NostrPanel({
 
     try {
       setStatus({ kind: "reading" });
+      // Before anything leaves the machine: the upload is public too.
+      const reason = await blockReason(publishPath);
+      setBlocked(reason);
+      if (reason) {
+        setStatus({ kind: "idle" });
+        return;
+      }
       const bytes = await readAudioFile(publishPath);
 
       setStatus({ kind: "uploading" });
@@ -306,7 +332,9 @@ export function NostrPanel({
         ? "uploading…"
         : status.kind === "publishing"
           ? "publishing…"
-          : status.kind === "ok"
+          : identity && file && blocked
+            ? `Not publishable: ${blocked}`
+            : status.kind === "ok"
             ? "published"
             : status.kind === "err"
               ? "failed — try again"
@@ -547,7 +575,7 @@ export function NostrPanel({
           />
           <button
             onClick={handlePublish}
-            disabled={!identity || !file || busy}
+            disabled={!identity || !file || busy || !!blocked}
             title={statusText}
             aria-label="Publish to Nostr"
             className={cn(

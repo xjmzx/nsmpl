@@ -16,6 +16,19 @@ below. Where it does share a contract with the suite, that is named in the entry
 > than notes taken at the time. Treat the git log as canonical if they ever
 > disagree. **0.3.0-beta.1** and **0.3.0-beta.6** were never tagged.
 
+## Unreleased
+
+### Fixed
+
+- **A sample from a release ndisc has locked can no longer be published.** The
+  Publish button is off and says which release holds it. It covers the release's
+  own tracks, its clips (renamed or edited ones too, while they stay in the clip
+  folders) and their AAC web copies. A new mix is held until ndisc has seen it,
+  and everything is held if ndisc's catalogue can't be read. A sample saved
+  outside those folders has no link back to its release, so it is not covered.
+- With more than one clip folder in `roots.json`, which one was used as the
+  clips home could change between launches. It is now always the first by name.
+
 ## 0.6.3 — 2026-11-24
 
 ### Added — update check on the version chip
