@@ -19,6 +19,7 @@ import { LeafIcon, LeafDots, CountBadge } from "./LeafIcon";
 import {
   clipsRoot,
   folderCoverage,
+  libraries as loadLibraries,
   listAudioFiles,
   listLeafFolders,
   pathExists,
@@ -26,7 +27,9 @@ import {
   type AudioFile,
   type ClipCoverage,
   type FolderEntry,
+  type LibraryPair,
 } from "../lib/tauri";
+import { setMasterRoots } from "../lib/roots";
 import { cn } from "../lib/cn";
 import { ClipBar, CoverageBar } from "./CoverageBar";
 import { matches, searchKey } from "../lib/search";
@@ -264,6 +267,9 @@ export function FileBrowser({
   const [releasedFilter, setReleasedFilter] = useState(false);
   // Home = the clip tree's root, from the suite roots manifest (not hardcoded).
   const [home, setHome] = useState<string | null>(null);
+  // Every library in roots.json (music, music_mixes, …), each with its own clip
+  // tree. Re-read on reload, so an edited roots.json needs no restart.
+  const [manifestLibs, setManifestLibs] = useState<LibraryPair[]>([]);
   // Per-clip coverage for the OPEN folder — clip length ÷ resolved source
   // length, probed live on folder-open (header-only ffprobe, no scan). Keyed by
   // clip path; cached per folder so revisits are free.
@@ -282,6 +288,25 @@ export function FileBrowser({
       .catch(() => setHome(null));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  const readLibraries = useCallback(() => {
+    loadLibraries()
+      .then((l) => {
+        setMasterRoots(l.map((x) => x.source));
+        setManifestLibs(l);
+      })
+      .catch(() => {}); // keep what we had: fewer masters would allow edits
+  }, []);
+  useEffect(readLibraries, [readLibraries]);
+  // The one holding `home` is the main library, whose source folder is this
+  // app's own setting (shift-click). Without a manifest it is the only one.
+  const libs = useMemo<LibraryPair[]>(() => {
+    const main = manifestLibs.find((l) => l.clips !== null && l.clips === home);
+    const own = { name: main?.name ?? "library", source: sourceRoot, clips: home };
+    return [
+      own,
+      ...manifestLibs.filter((l) => l !== main && l.source !== sourceRoot),
+    ];
+  }, [manifestLibs, home, sourceRoot]);
   useEffect(() => {
     releasedRels()
       .then((r) => setReleased(r ? new Set(r) : null))
@@ -320,8 +345,8 @@ export function FileBrowser({
   // loadDir is a plain function re-created each render, but it can be called
   // from effects that closed over an older one — read `home` through a ref so a
   // listing never classifies against a stale root.
-  const homeRef = useRef(home);
-  homeRef.current = home;
+  const clipRootsRef = useRef<(string | null)[]>([]);
+  clipRootsRef.current = libs.map((l) => l.clips);
 
   async function loadDir(path: string) {
     if (!path) return;
@@ -366,7 +391,10 @@ export function FileBrowser({
       localStorage.setItem(DIR_KEY, path);
       // Remember where we've been. Newest first, deduped by path — so
       // re-entering a folder promotes it rather than duplicating it.
-      const rec = classify(path, homeRef.current);
+      const rec = clipRootsRef.current.reduce<Recent | null>(
+        (got, root) => got ?? classify(path, root),
+        null,
+      );
       if (rec) {
         setRecents((prev) => {
           const next = [rec, ...prev.filter((r) => r.path !== rec.path)].slice(
@@ -442,9 +470,13 @@ export function FileBrowser({
     loadDir(picked);
   }
 
-  // The three roots, in a fixed order for prefix-matching the current dir.
+  // Every root, for prefix-matching the current dir.
   const rootBases = () =>
-    [sourceRoot, home ?? DEFAULT_CLIPS_ROOT, webRoot].filter(Boolean) as string[];
+    [
+      ...libs.flatMap((l) => [l.source, l.clips]),
+      home ?? DEFAULT_CLIPS_ROOT,
+      webRoot,
+    ].filter(Boolean) as string[];
 
   // Is `dir` inside this root's tree? (`+ "/"` guards the music / music_clips /
   // music_clips_comp prefix overlap.) Drives the active-view highlight.
@@ -464,6 +496,21 @@ export function FileBrowser({
       ? candidate
       : target;
     loadDir(dest);
+  }
+
+  // The library being browsed: the one holding `dir`, else (a web copy, or a
+  // folder outside them all) the main one. Source and Clips act on this one.
+  const lib =
+    libs.find((l) => underRoot(l.source) || underRoot(l.clips)) ?? libs[0];
+
+  // Another library: its clips if clips are on show, else its originals. An
+  // empty clip tree would look like a broken switch, so that opens originals.
+  async function switchLibrary(to: LibraryPair) {
+    if (to.clips && underRoot(lib.clips)) {
+      const made = await listLeafFolders(to.clips).catch(() => []);
+      if (made.length > 0) return loadDir(to.clips);
+    }
+    loadDir(to.source);
   }
 
   function toggleSort(key: SortKey) {
@@ -524,14 +571,14 @@ export function FileBrowser({
     if (parent) loadDir(parent);
   }
 
-  // Which of the three suite trees this listing belongs to — drives the single
+  // Which kind of suite tree this listing belongs to — drives the single
   // per-view type marker, so a glance says whether you're browsing (and about
   // to select from) source FLAC, 10s FLAC clips, or AAC web copies. null when
-  // the dir sits outside all three roots. The `+ "/"` in underRoot guards the
+  // the dir sits outside every root. The `+ "/"` in underRoot guards the
   // music / music_clips / music_clips_comp prefix overlap.
-  const viewType: "source" | "clip" | "web" | null = underRoot(sourceRoot)
+  const viewType: "source" | "clip" | "web" | null = underRoot(lib.source)
     ? "source"
-    : underRoot(home)
+    : underRoot(lib.clips)
       ? "clip"
       : underRoot(webRoot)
         ? "web"
@@ -598,43 +645,73 @@ export function FileBrowser({
         >
           <FolderInput size={14} className="-scale-y-100" />
         </button>
-        {/* Root switcher — two quick-jumps (Source · Clips), acting on the path
-            field to their left. Clips is the manifest home (source resolution +
+        {/* Which library: only with more than one in roots.json. */}
+        {libs.length > 1 && (
+          <div className="flex gap-0.5" role="group" aria-label="Library">
+            {libs.map((l) => (
+              <button
+                key={l.source}
+                onClick={() => switchLibrary(l)}
+                disabled={loading}
+                aria-pressed={l === lib}
+                title={`${l.source}${l.clips ? ` · clips in ${l.clips}` : ""}`}
+                className={cn(
+                  "rounded-md max-w-[8rem] truncate disabled:opacity-50",
+                  l === lib
+                    ? "bg-accent text-bg"
+                    : "bg-surface hover:bg-surfaceHover text-fg",
+                  D.control,
+                )}
+              >
+                {l.name}
+              </button>
+            ))}
+          </div>
+        )}
+        {/* Root switcher — two quick-jumps (Source · Clips) within that library,
+            acting on the path field to their left. Clips is the manifest home (source resolution +
             coverage read from it); Source is a per-app root (shift-click to
             re-point). The web (AAC) tree is no longer a browse target — it's
             surfaced as a per-row "web copy exists" chip in the clip view instead.
             The active view is inverted so the current tree reads at a glance. */}
         <div className="flex gap-0.5">
           <button
-            onClick={(e) => (e.shiftKey ? pickRoot("source") : switchRoot(sourceRoot))}
-            disabled={loading || !sourceRoot}
+            onClick={(e) =>
+              (e.shiftKey && lib === libs[0]
+                ? pickRoot("source")
+                : switchRoot(lib.source))
+            }
+            disabled={loading || !lib.source}
             className={cn(
               "rounded-md flex items-center",
               "disabled:opacity-50 disabled:cursor-not-allowed",
-              underRoot(sourceRoot)
-                ? "bg-accent text-bg"
-                : "bg-surface hover:bg-surfaceHover text-fg",
-              D.control,
-            )}
-            title={`Source library (${sourceRoot}) — keeps sub-path · shift-click to set`}
-            aria-label="Source library root"
-          >
-            <DiscIcon size={14} />
-          </button>
-          <button
-            onClick={() => home && switchRoot(home)}
-            disabled={loading || !home}
-            className={cn(
-              "rounded-md flex items-center",
-              "disabled:opacity-50 disabled:cursor-not-allowed",
-              underRoot(home)
+              underRoot(lib.source)
                 ? "bg-accent text-bg"
                 : "bg-surface hover:bg-surfaceHover text-fg",
               D.control,
             )}
             title={
-              home
-                ? `Clips — the FLAC clip tree root (${home}) — keeps sub-path`
+              `Source library (${lib.source}) — keeps sub-path · ` +
+              (lib === libs[0] ? "shift-click to set" : "set in roots.json")
+            }
+            aria-label="Source library root"
+          >
+            <DiscIcon size={14} />
+          </button>
+          <button
+            onClick={() => lib.clips && switchRoot(lib.clips)}
+            disabled={loading || !lib.clips}
+            className={cn(
+              "rounded-md flex items-center",
+              "disabled:opacity-50 disabled:cursor-not-allowed",
+              underRoot(lib.clips)
+                ? "bg-accent text-bg"
+                : "bg-surface hover:bg-surfaceHover text-fg",
+              D.control,
+            )}
+            title={
+              lib.clips
+                ? `Clips — the FLAC clip tree root (${lib.clips}) — keeps sub-path`
                 : "No clips root in the suite roots manifest"
             }
             aria-label="Clips — clip tree root"
@@ -657,7 +734,10 @@ export function FileBrowser({
           Browse
         </button>
         <button
-          onClick={() => loadDir(dir)}
+          onClick={() => {
+            readLibraries();
+            loadDir(dir);
+          }}
           disabled={loading || !dir}
           className={cn(
             "rounded-md bg-surface hover:bg-surfaceHover",

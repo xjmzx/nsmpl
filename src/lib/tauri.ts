@@ -260,3 +260,14 @@ export async function renderMix(
 export async function clipsRoot(): Promise<string | null> {
   return invoke<string | null>("clips_root");
 }
+
+/// A library of originals and the clip tree made from it, from roots.json.
+export interface LibraryPair {
+  name: string;
+  source: string;
+  clips: string | null;
+}
+
+export async function libraries(): Promise<LibraryPair[]> {
+  return invoke<LibraryPair[]>("libraries");
+}

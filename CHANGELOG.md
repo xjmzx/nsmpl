@@ -16,7 +16,22 @@ below. Where it does share a contract with the suite, that is named in the entry
 > than notes taken at the time. Treat the git log as canonical if they ever
 > disagree. **0.3.0-beta.1** and **0.3.0-beta.6** were never tagged.
 
-## Unreleased
+## 0.7.0 — 2027-01-01
+
+### Added
+
+- **A switch between libraries** in the Library panel, when the suite's
+  `roots.json` has more than one (such as `music` and `music_mixes`). The source
+  and clips buttons then act on the library in use. A library with no clips yet
+  opens at its originals.
+
+### Fixed
+
+- **Editing is off for the originals of every library.** Only the one source
+  folder set in the app was covered, so an edit of a track in `music_mixes`
+  would have saved a new file among the originals.
+
+## 0.6.4 — 2027-01-01
 
 ### Fixed
 

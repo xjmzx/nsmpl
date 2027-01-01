@@ -1162,6 +1162,9 @@ fn clear_identity() -> Result<(), String> {
 
 #[derive(Debug, Deserialize)]
 struct RootEntry {
+    /// "source" for a library of originals, "output" for a tree made from one.
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
     #[serde(default)]
     paths: Vec<String>,
     /// When set, files under this root mirror artifacts under the named root
@@ -1455,6 +1458,75 @@ fn clips_root() -> Result<Option<String>, String> {
         .and_then(|e| e.paths.first().cloned()))
 }
 
+/// A library of originals and the clip tree made from it.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct LibraryPair {
+    name: String,
+    source: String,
+    clips: Option<String>,
+}
+
+/// Every library in the manifest, by name. The pairing ntree uses.
+fn libraries_from(m: &RootsManifest) -> Vec<LibraryPair> {
+    let first = |e: &RootEntry| {
+        let p = e.paths.iter().map(|p| p.trim()).find(|p| !p.is_empty())?;
+        Some(p.trim_end_matches('/').to_owned())
+    };
+    m.roots
+        .iter()
+        .filter(|(_, e)| e.kind.as_deref() == Some("source"))
+        .filter_map(|(name, e)| {
+            Some(LibraryPair {
+                name: name.clone(),
+                source: first(e)?,
+                clips: m
+                    .roots
+                    .values()
+                    .find(|c| c.mirror_of.as_deref() == Some(name.as_str()))
+                    .and_then(first),
+            })
+        })
+        .collect()
+}
+
+/// Empty when there is no manifest: the app then has its one source folder.
+#[tauri::command]
+fn libraries() -> Vec<LibraryPair> {
+    load_roots_manifest().map(|m| libraries_from(&m)).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+
+    #[test]
+    fn each_library_comes_with_its_own_clip_tree() {
+        let m: RootsManifest = serde_json::from_str(
+            r#"{"version":1,"roots":{
+            "music":             {"type":"source","paths":["/data/music/"]},
+            "music_clips":       {"type":"output","paths":["/data/music_clips"],"mirrorOf":"music"},
+            "music_mixes":       {"type":"source","paths":["/data/music_mixes"],"collection":"Mixes"},
+            "music_mixes_clips": {"type":"output","paths":["/data/music_mixes_clips"],"mirrorOf":"music_mixes"},
+            "radio":             {"type":"source","paths":["/data/radio"]},
+            "empty":             {"type":"source","paths":[]}
+        }}"#,
+        )
+        .unwrap();
+        let got: Vec<(String, String, Option<String>)> =
+            libraries_from(&m).into_iter().map(|l| (l.name, l.source, l.clips)).collect();
+        let s = |x: &str| x.to_string();
+        assert_eq!(
+            got,
+            vec![
+                (s("music"), s("/data/music"), Some(s("/data/music_clips"))),
+                (s("music_mixes"), s("/data/music_mixes"), Some(s("/data/music_mixes_clips"))),
+                (s("radio"), s("/data/radio"), None),
+            ]
+        );
+    }
+}
+
 /// Relpaths (under the library root) of the releases ndisc has published.
 /// `Ok(None)` when no manifest has been exported — the ordinary cold state, not
 /// an error, and the UI simply doesn't offer the filter.
@@ -1715,6 +1787,7 @@ pub fn run() {
             known_bpm,
             released_rels,
             clips_root,
+            libraries,
             lock::publish_block,
             folder_coverage
         ])

@@ -8,6 +8,13 @@ export const DEFAULT_SOURCE_ROOT = "/data/music";
 export const DEFAULT_CLIPS_ROOT = "/data/music_clips";
 export const DEFAULT_WEB_ROOT = "/data/music_clips_comp";
 
+/** Every library of originals in roots.json. Filled by FileBrowser at startup; until
+ *  then only the app's own source folder is known. */
+let masters: string[] = [];
+export function setMasterRoots(paths: string[]): void {
+  masters = paths;
+}
+
 export function sourceRoot(): string {
   return localStorage.getItem(SRC_ROOT_KEY) ?? DEFAULT_SOURCE_ROOT;
 }
@@ -27,7 +34,7 @@ function under(path: string, root: string): boolean {
  */
 export function editGuardReason(path: string | null | undefined): string | null {
   if (!path) return null;
-  if (under(path, sourceRoot())) return "source master";
+  if ([sourceRoot(), ...masters].some((r) => under(path, r))) return "source master";
   if (under(path, webRoot())) return "web (AAC) copy";
   return null;
 }
