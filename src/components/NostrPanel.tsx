@@ -12,7 +12,15 @@ import {
 } from "lucide-react";
 import { Section } from "./Section";
 import { CollapsedStrip } from "./CollapsedStrip";
-import { clipsRoot, pathExists, publishBlock, readAudioFile, type AudioFile } from "../lib/tauri";
+import {
+  clipsRoot,
+  libraries,
+  pathExists,
+  publishBlock,
+  readAudioFile,
+  type AudioFile,
+} from "../lib/tauri";
+import { DEFAULT_CLIPS_ROOT, fallbackWebRoot, under } from "../lib/roots";
 import {
   DEFAULT_NIP96_ENDPOINT,
   generateIdentity,
@@ -91,12 +99,8 @@ const MIME_BY_EXT: Record<string, string> = {
   wv: "audio/x-wavpack",
 };
 
-// The Compress step (ntree) writes AAC web copies (.m4a) here, mirroring the clips
-// tree. Keys match FileBrowser's persisted per-app roots.
-const WEB_ROOT_KEY = "smpl-tool.root.web";
-const DEFAULT_WEB_ROOT = "/data/music_clips_comp";
-const DEFAULT_CLIPS_ROOT = "/data/music_clips";
-// Must match ntree's WEB_CLIP_EXT — a web copy is found by name alone.
+// The Compress step (ntree) writes AAC web copies (.m4a) in a tree mirroring the
+// clips one. Must match ntree's WEB_CLIP_EXT — a web copy is found by name alone.
 const WEB_CLIP_EXT = "m4a";
 
 function mimeFor(name: string): string {
@@ -107,8 +111,9 @@ function mimeFor(name: string): string {
 /** Why publishing this file is refused, or null. If ndisc's locks can't be
  *  checked it is refused too: a publish can't be taken back. */
 function blockReason(path: string): Promise<string | null> {
-  const webRoot = localStorage.getItem(WEB_ROOT_KEY) ?? DEFAULT_WEB_ROOT;
-  return publishBlock(path, webRoot).catch((e) => `ndisc's locks can't be checked (${String(e)})`);
+  return publishBlock(path, fallbackWebRoot()).catch(
+    (e) => `ndisc's locks can't be checked (${String(e)})`,
+  );
 }
 
 type Status =
@@ -201,17 +206,23 @@ export function NostrPanel({
       setWebPath(null);
       setFormat("flac");
       if (!file) return;
-      const cr = (await clipsRoot().catch(() => null)) ?? DEFAULT_CLIPS_ROOT;
-      const wr = localStorage.getItem(WEB_ROOT_KEY) ?? DEFAULT_WEB_ROOT;
+      // The file's own library: a clip's web copy is in that library's tree.
+      const home = (await clipsRoot().catch(() => null)) ?? DEFAULT_CLIPS_ROOT;
+      const libs = await libraries().catch(() => []);
+      const own = libs.find((l) =>
+        [l.clips, l.web].some((r) => r && under(file.path, r)),
+      );
+      const cr = own?.clips ?? home;
+      const wr = own?.web ?? (cr === home ? fallbackWebRoot() : null);
       const webExt = new RegExp(`\\.${WEB_CLIP_EXT}$`, "i");
       const isFlac = /\.flac$/i.test(file.path);
       // An .m4a is a web copy only inside the web root — elsewhere it is just
       // somebody's AAC file, and has no FLAC twin to pair with.
-      const isWeb = webExt.test(file.path) && file.path.startsWith(wr + "/");
+      const isWeb = !!wr && webExt.test(file.path) && file.path.startsWith(wr + "/");
       if (!isFlac && !isWeb) return; // only FLAC clips / web copies pair up
       let rel: string | null = null;
       if (file.path.startsWith(cr + "/")) rel = file.path.slice(cr.length + 1);
-      else if (file.path.startsWith(wr + "/")) rel = file.path.slice(wr.length + 1);
+      else if (wr && file.path.startsWith(wr + "/")) rel = file.path.slice(wr.length + 1);
       const flacCand = isFlac
         ? file.path
         : rel
@@ -219,7 +230,7 @@ export function NostrPanel({
           : null;
       const webCand = isWeb
         ? file.path
-        : rel
+        : rel && wr
           ? `${wr}/${rel.replace(/\.flac$/i, `.${WEB_CLIP_EXT}`)}`
           : null;
       const [flacOk, webOk] = await Promise.all([

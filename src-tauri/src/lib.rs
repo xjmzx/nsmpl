@@ -1300,19 +1300,35 @@ fn find_by_stem(root: &str, stem_rel: &str) -> Option<String> {
     None
 }
 
+/// The tree made from the root called `name`: a library's clips, or a clip
+/// tree's AAC web copies.
+fn mirror_of<'a>(m: &'a RootsManifest, name: &str) -> Option<(&'a str, &'a RootEntry)> {
+    m.roots
+        .iter()
+        .find(|(_, e)| e.mirror_of.as_deref() == Some(name))
+        .map(|(n, e)| (n.as_str(), e))
+}
+
+/// An entry's folder: its first path that isn't blank, without a trailing slash.
+fn root_path(e: &RootEntry) -> Option<String> {
+    let p = e.paths.iter().map(|p| p.trim()).find(|p| !p.is_empty())?;
+    Some(p.trim_end_matches('/').to_owned())
+}
+
 #[tauri::command]
 fn resolve_source(path: String) -> SourceResolution {
+    load_roots_manifest().map(|m| resolve_in(&m, &path)).unwrap_or_default()
+}
+
+fn resolve_in(manifest: &RootsManifest, path: &str) -> SourceResolution {
     let mut out = SourceResolution::default();
-    let Some(manifest) = load_roots_manifest() else {
-        return out;
-    };
 
     // Longest matching root path wins (segment-safe), so nested roots resolve
     // to the deepest one.
     let mut best: Option<(&String, &RootEntry, usize, String)> = None;
     for (name, entry) in &manifest.roots {
         for rp in &entry.paths {
-            if let Some(rel) = rel_under(rp, &path) {
+            if let Some(rel) = rel_under(rp, path) {
                 let len = rp.trim_end_matches('/').len();
                 if best.as_ref().map_or(true, |(_, _, blen, _)| len > *blen) {
                     best = Some((name, entry, len, rel));
@@ -1328,9 +1344,16 @@ fn resolve_source(path: String) -> SourceResolution {
 
     // If this root mirrors another, resolve the clip back to its source track.
     if let Some(mirror_name) = &entry.mirror_of {
-        if let (Some(mirror), Some(stem_rel)) =
-            (manifest.roots.get(mirror_name), strip_clip_suffix(&rel))
-        {
+        // A web copy mirrors a clip tree, which mirrors the library: go up to
+        // the library. Bounded, in case the manifest's roots mirror in a circle.
+        let mut mirror = manifest.roots.get(mirror_name);
+        for _ in 0..4 {
+            match mirror.and_then(|e| e.mirror_of.as_ref()) {
+                Some(up) => mirror = manifest.roots.get(up),
+                None => break,
+            }
+        }
+        if let (Some(mirror), Some(stem_rel)) = (mirror, strip_clip_suffix(&rel)) {
             for mp in &mirror.paths {
                 if let Some(found) = find_by_stem(mp, &stem_rel) {
                     out.source_path = Some(found);
@@ -1363,9 +1386,9 @@ struct ClipCoverage {
     path: String,
     clip_secs: Option<f64>,
     source_secs: Option<f64>,
-    /// The clip's AAC web copy exists under `web_root` (the compress-dest
-    /// mirror — same sub-path, `.flac` → `.m4a`). False when no web root is
-    /// passed or the copy is absent. Powers the third coverage-by-type dot.
+    /// The clip's AAC web copy exists (same sub-path, `.flac` → `.m4a`) in the
+    /// web tree roots.json gives its clip tree, or under `web_root` when it
+    /// gives none. Powers the third coverage-by-type dot.
     web_exists: bool,
 }
 
@@ -1375,6 +1398,7 @@ fn folder_coverage(
     web_root: Option<String>,
 ) -> Result<Vec<ClipCoverage>, String> {
     let files = list_audio_files(dir)?;
+    let manifest = load_roots_manifest();
     let mut out = Vec::with_capacity(files.len());
     for f in files {
         if f.is_video {
@@ -1387,7 +1411,7 @@ fn folder_coverage(
             continue;
         }
         let clip_secs = probe_duration(&f.path).ok();
-        let res = resolve_source(f.path.clone());
+        let res = manifest.as_ref().map(|m| resolve_in(m, &f.path)).unwrap_or_default();
         let source_secs = match (res.source_exists, res.source_path) {
             (true, Some(sp)) => probe_duration(&sp).ok(),
             _ => None,
@@ -1395,7 +1419,12 @@ fn folder_coverage(
         // AAC web copy — the clip's rel (under the clips root, from
         // resolve_source) mapped into the web root with the extension swapped.
         // A header-free existence check, so it stays as cheap as the bar probe.
-        let web_exists = match (&web_root, &res.rel) {
+        let web = manifest
+            .as_ref()
+            .zip(res.root.as_deref())
+            .and_then(|(m, root)| root_path(mirror_of(m, root)?.1))
+            .or_else(|| web_root.clone());
+        let web_exists = match (&web, &res.rel) {
             (Some(wr), Some(rel)) if !wr.is_empty() => Path::new(&format!(
                 "{}/{}",
                 wr.trim_end_matches('/'),
@@ -1451,40 +1480,41 @@ fn clips_root() -> Result<Option<String>, String> {
     let Some(manifest) = load_roots_manifest() else {
         return Ok(None);
     };
-    Ok(manifest
-        .roots
-        .values()
-        .find(|e| e.mirror_of.is_some())
-        .and_then(|e| e.paths.first().cloned()))
+    Ok(clips_root_from(&manifest))
 }
 
-/// A library of originals and the clip tree made from it.
+/// Not a web tree, which mirrors a clip tree rather than a library.
+fn clips_root_from(m: &RootsManifest) -> Option<String> {
+    let is_mirror = |name: &String| m.roots.get(name).is_some_and(|e| e.mirror_of.is_some());
+    m.roots
+        .values()
+        .find(|e| e.mirror_of.as_ref().is_some_and(|of| !is_mirror(of)))
+        .and_then(root_path)
+}
+
+/// A library of originals, the clip tree made from it, and the AAC web copies
+/// made from that.
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct LibraryPair {
     name: String,
     source: String,
     clips: Option<String>,
+    web: Option<String>,
 }
 
 /// Every library in the manifest, by name. The pairing ntree uses.
 fn libraries_from(m: &RootsManifest) -> Vec<LibraryPair> {
-    let first = |e: &RootEntry| {
-        let p = e.paths.iter().map(|p| p.trim()).find(|p| !p.is_empty())?;
-        Some(p.trim_end_matches('/').to_owned())
-    };
     m.roots
         .iter()
         .filter(|(_, e)| e.kind.as_deref() == Some("source"))
         .filter_map(|(name, e)| {
+            let clips = mirror_of(m, name);
             Some(LibraryPair {
                 name: name.clone(),
-                source: first(e)?,
-                clips: m
-                    .roots
-                    .values()
-                    .find(|c| c.mirror_of.as_deref() == Some(name.as_str()))
-                    .and_then(first),
+                source: root_path(e)?,
+                clips: clips.and_then(|(_, c)| root_path(c)),
+                web: clips.and_then(|(n, _)| mirror_of(m, n)).and_then(|(_, w)| root_path(w)),
             })
         })
         .collect()
@@ -1524,6 +1554,60 @@ mod library_tests {
                 (s("radio"), s("/data/radio"), None),
             ]
         );
+        assert!(libraries_from(&m).iter().all(|l| l.web.is_none()), "none listed");
+    }
+
+    /// Each library has its own web copies, and a web tree is never taken for a
+    /// clip tree, even when its name sorts first.
+    #[test]
+    fn each_clip_tree_comes_with_its_own_web_copies() {
+        let m: RootsManifest = serde_json::from_str(
+            r#"{"roots":{
+            "aac":         {"type":"output","paths":["/m/clips_comp/"],"mirrorOf":"clips"},
+            "clips":       {"type":"output","paths":["/m/clips"],"mirrorOf":"music"},
+            "clips_apple": {"type":"output","paths":["/m/clips_apple"],"mirrorOf":"music_apple"},
+            "clips_apple_comp": {"type":"output","paths":["/m/clips_apple_comp"],"mirrorOf":"clips_apple"},
+            "music":       {"type":"source","paths":["/m/lib"]},
+            "music_apple": {"type":"source","paths":["/v/Apple"]}
+        }}"#,
+        )
+        .unwrap();
+        assert_eq!(clips_root_from(&m).as_deref(), Some("/m/clips"));
+        let got: Vec<_> = libraries_from(&m).into_iter().map(|l| (l.name, l.web)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("music".to_string(), Some("/m/clips_comp".to_string())),
+                ("music_apple".to_string(), Some("/m/clips_apple_comp".to_string())),
+            ]
+        );
+    }
+
+    /// A clip and its web copy both come from the library's track.
+    #[test]
+    fn a_web_copy_resolves_to_the_track_not_the_clip() {
+        let base = std::env::temp_dir().join(format!("nsmpl-web-{}", std::process::id()));
+        let at = |p: &str| base.join(p).to_string_lossy().into_owned();
+        for f in ["lib/A/B/01.flac", "clips/A/B/01.10s.flac", "web/A/B/01.10s.m4a"] {
+            let p = base.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"").unwrap();
+        }
+        let m: RootsManifest = serde_json::from_value(serde_json::json!({"roots": {
+            "music": {"type": "source", "paths": [at("lib")]},
+            "clips": {"type": "output", "paths": [at("clips")], "mirrorOf": "music"},
+            "web":   {"type": "output", "paths": [at("web")], "mirrorOf": "clips"},
+            "loop":  {"type": "output", "paths": [at("loop")], "mirrorOf": "loop"}
+        }}))
+        .unwrap();
+        let clip = resolve_in(&m, &at("clips/A/B/01.10s.flac"));
+        let web = resolve_in(&m, &at("web/A/B/01.10s.m4a"));
+        let circle = resolve_in(&m, &at("loop/A/01.10s.flac"));
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(clip.source_path, Some(at("lib/A/B/01.flac")));
+        assert_eq!((web.source_path, web.source_exists), (Some(at("lib/A/B/01.flac")), true));
+        assert_eq!(web.root.as_deref(), Some("web"));
+        assert!(!circle.source_exists);
     }
 }
 

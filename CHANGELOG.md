@@ -16,6 +16,21 @@ below. Where it does share a contract with the suite, that is named in the entry
 > than notes taken at the time. Treat the git log as canonical if they ever
 > disagree. **0.3.0-beta.1** and **0.3.0-beta.6** were never tagged.
 
+## 0.7.1 — 2027-01-01
+
+### Fixed
+
+- **The source and web copy folders come from `roots.json`.** Both were fixed to
+  a path that only one computer has, and the web one could no longer be set in
+  the app. A source folder set with a shift-click still wins. Where `roots.json`
+  doesn't list a web folder (a root that mirrors the clips one), the old path is
+  used.
+- **Each library has its own web copies.** Only the main library's folder was
+  looked in, so clips of the others never showed one, and published as FLAC.
+- **Web copies are protected from editing in every library.**
+- **A web copy leads back to its original track**, not to its clip, so a tempo is
+  stored against the track.
+
 ## 0.7.0 — 2027-01-01
 
 ### Added

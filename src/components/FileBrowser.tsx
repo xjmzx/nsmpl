@@ -29,7 +29,14 @@ import {
   type FolderEntry,
   type LibraryPair,
 } from "../lib/tauri";
-import { setMasterRoots } from "../lib/roots";
+import {
+  DEFAULT_CLIPS_ROOT,
+  DEFAULT_SOURCE_ROOT,
+  SRC_ROOT_KEY,
+  fallbackWebRoot,
+  savedSourceRoot,
+  setLibraries,
+} from "../lib/roots";
 import { cn } from "../lib/cn";
 import { ClipBar, CoverageBar } from "./CoverageBar";
 import { matches, searchKey } from "../lib/search";
@@ -88,13 +95,6 @@ interface FileBrowserProps {
 }
 
 const DIR_KEY = "smpl-tool.lib.dir";
-// Per-app roots for the three suite dirs (option 2 — no shared-manifest change).
-// Clips uses the manifest `home`; Source + Web are these persisted per-app paths.
-const SRC_ROOT_KEY = "smpl-tool.root.source";
-const WEB_ROOT_KEY = "smpl-tool.root.web";
-const DEFAULT_SOURCE_ROOT = "/data/music";
-const DEFAULT_CLIPS_ROOT = "/data/music_clips";
-const DEFAULT_WEB_ROOT = "/data/music_clips_comp";
 const SORT_KEY = "smpl-tool.lib.sort";
 const RECENT_KEY = "smpl-tool.lib.recent";
 
@@ -244,15 +244,9 @@ export function FileBrowser({
 }: FileBrowserProps) {
   const D = DENSITY[density];
   const [dir, setDir] = useState(() => localStorage.getItem(DIR_KEY) ?? "");
-  // Source (music) + Web (AAC) roots — the two per-app quick-jump targets that
-  // complement the manifest-derived Clips `home`. Shift-click their toolbar
-  // buttons to re-point them.
-  const [sourceRoot, setSourceRoot] = useState(
-    () => localStorage.getItem(SRC_ROOT_KEY) ?? DEFAULT_SOURCE_ROOT,
-  );
-  const [webRoot, setWebRoot] = useState(
-    () => localStorage.getItem(WEB_ROOT_KEY) ?? DEFAULT_WEB_ROOT,
-  );
+  // The main library's source folder, if it was set here: shift-click the
+  // Source button. Null = the one in roots.json.
+  const [savedSource, setSavedSource] = useState(savedSourceRoot);
   const [files, setFiles] = useState<AudioFile[]>([]);
   // Folder mode: the loaded dir held no direct audio, so we list its leaf
   // folders (release-grain, artist/release columns + has-audio dot) instead of
@@ -291,22 +285,24 @@ export function FileBrowser({
   const readLibraries = useCallback(() => {
     loadLibraries()
       .then((l) => {
-        setMasterRoots(l.map((x) => x.source));
+        setLibraries(l);
         setManifestLibs(l);
       })
       .catch(() => {}); // keep what we had: fewer masters would allow edits
   }, []);
   useEffect(readLibraries, [readLibraries]);
-  // The one holding `home` is the main library, whose source folder is this
-  // app's own setting (shift-click). Without a manifest it is the only one.
+  // The one holding `home` is the main library, whose source folder can be set
+  // in this app (shift-click). Without a manifest it is the only one.
   const libs = useMemo<LibraryPair[]>(() => {
     const main = manifestLibs.find((l) => l.clips !== null && l.clips === home);
-    const own = { name: main?.name ?? "library", source: sourceRoot, clips: home };
+    const source = savedSource ?? main?.source ?? DEFAULT_SOURCE_ROOT;
+    const web = main?.web ?? fallbackWebRoot();
+    const own = { name: main?.name ?? "library", source, clips: home, web };
     return [
       own,
-      ...manifestLibs.filter((l) => l !== main && l.source !== sourceRoot),
+      ...manifestLibs.filter((l) => l !== main && l.source !== source),
     ];
-  }, [manifestLibs, home, sourceRoot]);
+  }, [manifestLibs, home, savedSource]);
   useEffect(() => {
     releasedRels()
       .then((r) => setReleased(r ? new Set(r) : null))
@@ -375,7 +371,7 @@ export function FileBrowser({
           setCoverage(new Map(cached.map((c) => [c.path, c])));
         } else {
           setCoverage(new Map());
-          folderCoverage(path, webRoot)
+          folderCoverage(path, fallbackWebRoot())
             .then((rows) => {
               coverageCache.current.set(path, rows);
               if (coverageDirRef.current === path) {
@@ -447,35 +443,25 @@ export function FileBrowser({
     if (typeof picked === "string") loadDir(picked);
   }
 
-  // Shift-click a root button → pick + persist that root, then jump to it.
-  async function pickRoot(which: "source" | "web") {
-    const cur = which === "source" ? sourceRoot : webRoot;
+  // Shift-click the Source button → pick + persist that root, then jump to it.
+  async function pickSource() {
     const picked = await open({
       directory: true,
       multiple: false,
-      title:
-        which === "source"
-          ? "Set the source library root"
-          : "Set the web (AAC) clips root",
-      defaultPath: cur || undefined,
+      title: "Set the source library root",
+      defaultPath: libs[0].source || undefined,
     });
     if (typeof picked !== "string") return;
-    if (which === "source") {
-      setSourceRoot(picked);
-      localStorage.setItem(SRC_ROOT_KEY, picked);
-    } else {
-      setWebRoot(picked);
-      localStorage.setItem(WEB_ROOT_KEY, picked);
-    }
+    setSavedSource(picked);
+    localStorage.setItem(SRC_ROOT_KEY, picked);
     loadDir(picked);
   }
 
   // Every root, for prefix-matching the current dir.
   const rootBases = () =>
     [
-      ...libs.flatMap((l) => [l.source, l.clips]),
+      ...libs.flatMap((l) => [l.source, l.clips, l.web]),
       home ?? DEFAULT_CLIPS_ROOT,
-      webRoot,
     ].filter(Boolean) as string[];
 
   // Is `dir` inside this root's tree? (`+ "/"` guards the music / music_clips /
@@ -498,10 +484,10 @@ export function FileBrowser({
     loadDir(dest);
   }
 
-  // The library being browsed: the one holding `dir`, else (a web copy, or a
-  // folder outside them all) the main one. Source and Clips act on this one.
+  // The library being browsed: the one holding `dir`, else (a folder outside
+  // them all) the main one. Source and Clips act on this one.
   const lib =
-    libs.find((l) => underRoot(l.source) || underRoot(l.clips)) ?? libs[0];
+    libs.find((l) => [l.source, l.clips, l.web].some(underRoot)) ?? libs[0];
 
   // Another library: its clips if clips are on show, else its originals. An
   // empty clip tree would look like a broken switch, so that opens originals.
@@ -580,7 +566,7 @@ export function FileBrowser({
     ? "source"
     : underRoot(lib.clips)
       ? "clip"
-      : underRoot(webRoot)
+      : underRoot(lib.web)
         ? "web"
         : null;
   const filterActive = query.trim().length > 0;
@@ -678,7 +664,7 @@ export function FileBrowser({
           <button
             onClick={(e) =>
               (e.shiftKey && lib === libs[0]
-                ? pickRoot("source")
+                ? pickSource()
                 : switchRoot(lib.source))
             }
             disabled={loading || !lib.source}

@@ -68,7 +68,8 @@ export async function resolveSource(path: string): Promise<SourceResolution> {
 }
 
 /** Why this file must not be published (it comes from a release ndisc has
- *  locked), or null. `webRoot` is the folder of AAC web copies. */
+ *  locked), or null. `webRoot` is the folder of AAC web copies when roots.json
+ *  doesn't list one. */
 export async function publishBlock(path: string, webRoot: string): Promise<string | null> {
   return invoke<string | null>("publish_block", { path, webRoot });
 }
@@ -81,7 +82,8 @@ export interface ClipCoverage {
   path: string;
   clipSecs: number | null;
   sourceSecs: number | null;
-  /** The clip's AAC web copy exists under the web root (compress-dest mirror).
+  /** The clip's AAC web copy exists in its library's web tree, or under
+   *  `webRoot` when roots.json lists none.
    *  Drives the third coverage-by-type dot. */
   webExists: boolean;
 }
@@ -261,11 +263,13 @@ export async function clipsRoot(): Promise<string | null> {
   return invoke<string | null>("clips_root");
 }
 
-/// A library of originals and the clip tree made from it, from roots.json.
+/// A library of originals, the clip tree made from it, and the AAC web copies
+/// made from that, from roots.json.
 export interface LibraryPair {
   name: string;
   source: string;
   clips: string | null;
+  web: string | null;
 }
 
 export async function libraries(): Promise<LibraryPair[]> {
